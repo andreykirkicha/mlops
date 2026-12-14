@@ -1,164 +1,141 @@
-# ДЗ-2. Одна модель, два интерфейса: Docker и gRPC
+Сервис описывает фотографии с помощью SmolVLM-256M-Instruct.
 
-Вам необходимо реализовать сервис, который принимает фотографию и возвращает её описание на английском языке. Модель SmolVLM-256M-Instruct и клиент проверки уже готовы. Ваша задача — запустить HTTP и gRPC из одного Docker-образа и убедиться, что на одну фотографию с одинаковыми параметрами оба сервиса возвращают одинаковую подпись.
+Из корня клонированного репозитория перейти в `starter/`, скачать веса с
+проверкой SHA-256 и запустить 9 тестов готовой части:
 
-**Оценка — сдал / не сдал.**
+```bash
+cd homework/02-model-service/starter
+bash run_tools.sh python download_model.py
+bash run_tools.sh pytest -q tests/test_given.py
+```
 
-## Зачем мы это делаем
+## Тестирование
 
-Пока модель вызывают из Python, клиенту нужны её веса и зависимости. Если модель работает в отдельном сервисе, клиенту достаточно отправить фотографию. В этой работе вы проверите, что при переходе от прямого вызова к сетевому запросу модель получает те же байты и выдаёт ту же подпись.
+Дополнительные тесты находятся в `tests/test_caption_input.py`:\
+`test_png_at_pixel_limit_is_accepted`: на вход PNG 1024×1024, ровно 1 048 576 пикселей, проверяется ошибочное отклонение допустимой границы, например при замене `>` на `>=` в проверке числа пикселей\
+`test_valid_gif_is_rejected`: на вход GIF 16×16, проверяется отклонение неподдерживаемого формата изображения
 
-## Что дано и что нужно сделать
+Команды тестирования (из `starter/`):
 
-| Каталог / файл | Назначение |
-|---|---|
-| `assets/`, [model.py](starter/model.py) | Контрольные изображения, список файлов модели, готовый код проверки входа и генерации подписи |
-| [service.py](starter/service.py) | Реализуйте HTTP-маршруты, метод gRPC и регистрацию обработчика |
-| [predict.proto](starter/proto/predict.proto) | Опишите поля запроса и ответа gRPC |
-| [Dockerfile](starter/Dockerfile) | Соберите один образ для обоих сервисов |
-| [tests/](starter/tests/) | Здесь лежат выданные тесты; сюда же добавьте два своих |
-| [check.py](starter/check.py) | Готовый клиент для сравнения Python, HTTP и gRPC |
+```bash
+bash run_tools.sh python -m grpc_tools.protoc -Iproto \
+  --python_out=. --grpc_python_out=. proto/predict.proto
+bash run_tools.sh pytest -q
+```
 
-### В каком порядке работать
+![alt text](images/image.png)
 
-| Шаг | Что сделать | Как понять, что можно идти дальше |
-|---|---|---|
-| Подготовка | Скачать веса и проверить модель | Прошли 9 тестов готовой части |
-| 1. Интерфейсы | Описать сообщения, реализовать обработчики и добавить два теста | Проходит полный набор тестов |
-| 2. Контейнеры | Собрать образ и запустить HTTP и gRPC | HTTP возвращает `ready: true`, gRPC пишет `gRPC ready` |
-| 3. Проверка | Сравнить ответы и проверить хранение данных | Подписи совпадают, журнал переживает замену контейнера, запись в каталог модели запрещена |
+## Сборка и запуск сервисов
 
-## Введение: как фотография попадает в модель
+```bash
+docker build -t hw2:model .
+docker volume create hw2-logs
+```
 
-В HTTP-запросе фотография приходит как строка base64 внутри JSON. В gRPC клиент вызывает метод `Predict` и передаёт байты файла в сообщении Protobuf. Файл `.proto` описывает поля этого сообщения. По нему генерируются классы Python, которыми пользуются клиент и сервер.
+Сеть `hw2-network` создаётся скриптом `run_tools.sh` на этапе подготовки.
+Запустить оба сервиса из одного образа:
 
-Например, для `cats.jpg` HTTP-обработчику сначала нужно раскодировать строку. После этого оба обработчика передают одни и те же байты в `CaptionInput` и вызывают модель. Поэтому эталон для сравнения — прямой вызов модели из Python.
+```bash
+docker run -d --name hw2-http --network hw2-network \
+  -p 127.0.0.1:8000:8000 \
+  --mount "type=bind,source=$PWD/../assets,target=/models,readonly" \
+  --mount type=volume,source=hw2-logs,target=/logs \
+  hw2:model http
 
-### Рабочий пример: проверка модели без сервиса
+docker run -d --name hw2-grpc --network hw2-network \
+  -p 127.0.0.1:50051:50051 \
+  --mount "type=bind,source=$PWD/../assets,target=/models,readonly" \
+  --mount type=volume,source=hw2-logs,target=/logs \
+  hw2:model grpc
+```
 
-Скопируйте папку ДЗ целиком и перейдите в `starter/`; рядом с ним должен лежать каталог `assets/`. Все команды ниже выполняйте из `starter/`.
+![alt text](images/image-1.png)
 
-- Скачайте веса (около 518 МБ) и запустите тесты готовой части. Скрипт `run_tools.sh` запускает команды в Docker:
+Дождаться готовности сервисов: `curl` повторяет подключение во время загрузки
+HTTP-сервиса, а проверка gRPC ожидает доступности канала.
+`docker logs` выводит журнал, в котором должна появиться строка `gRPC ready`:
 
-  ```bash
-  bash run_tools.sh python download_model.py
-  bash run_tools.sh pytest -q tests/test_given.py
-  ```
+```bash
+curl --fail --retry 60 --retry-delay 2 --retry-connrefused \
+  --retry-max-time 180 http://127.0.0.1:8000/health
+docker exec hw2-grpc python -c \
+  'import grpc; channel = grpc.insecure_channel("127.0.0.1:50051"); grpc.channel_ready_future(channel).result(timeout=180); channel.close()'
+docker logs hw2-grpc
+```
 
-  Должны пройти все 9 тестов из `test_given.py`. Остальные тесты запускайте после реализации контракта и обработчиков.
+![alt text](images/image-2.png)
 
-## Контракт сервиса
+## Проверки результата и хранения данных
 
-| Свойство | Требование |
-|---|---|
-| Изображение | JPEG или PNG; максимум 1 048 576 байт и 1 048 576 пикселей |
-| Лимит `max_new_tokens` | От 1 до 48 включительно; при пропуске поля модель использует 24 |
-| Ответ | `caption` — подпись, `model_version` — версия модели, `image_sha256` — хеш исходных байтов, `request_id` — уникальный ID вызова |
-| Неверный вход | HTTP возвращает 422, gRPC — `INVALID_ARGUMENT` |
+### Совпадение Python, HTTP и gRPC
 
-Для gRPC зафиксированы имена, номера и типы полей:
+```bash
+bash run_tools.sh python check.py \
+  --http http://hw2-http:8000 --grpc hw2-grpc:50051 \
+  --report state/responses.json
+```
 
-| Сообщение | Поля: номер, тип и имя |
-|---|---|
-| `CaptionRequest` | 1: `optional bytes image`; 2: `optional int32 max_new_tokens` |
-| `PredictionResponse` | 1: `string caption`; 2: `string model_version`; 3: `string request_id`; 4: `string image_sha256` |
+![alt text](images/image-3.png)
 
-## Этапы выполнения
+### Запрет записи в каталог модели
 
-### 1. HTTP и gRPC
+```bash
+docker exec hw2-http python -c \
+  'from pathlib import Path; Path("/models/write-probe").write_text("x")'
+```
 
-Модель уже загружается один раз при запуске каждого сервиса. HTTP-обработчикам она доступна как `app.state.runner`, классу `Predictor` — как `self.runner`.
+![alt text](images/image-4.png)
 
-**HTTP**
+### Общий журнал и сохранность после замены контейнеров
 
-- В `GET /health` верните JSON с `ready: true` и версией загруженной модели в поле `model_version`.
-- В `POST /predict` декодируйте `image_base64` с проверкой base64. Передайте байты и лимит токенов в `CaptionInput` и верните результат `runner.predict(value, protocol="http")`. При неверной кодировке или недопустимом изображении верните HTTP 422.
+Показать ответы клиента, сохранить ID первого gRPC-запроса в переменную
+`grpc_request_id` и найти его в журнале из HTTP-контейнера. Наличие записи
+с `"protocol": "grpc"` подтверждает, что журнал общий:
 
-**gRPC**
+```bash
+cat state/responses.json
+grpc_request_id=$(bash run_tools.sh python -c \
+  'import json; from pathlib import Path; print(next(item["request_id"] for item in json.loads(Path("state/responses.json").read_text()) if item["protocol"] == "grpc"))')
+docker exec hw2-http cat /logs/requests.jsonl | grep -F -- "$grpc_request_id"
+```
 
-- В [predict.proto](starter/proto/predict.proto) опишите сообщения метода `Predict` по таблице в разделе «Контракт сервиса».
-- В `Predict` передайте байты изображения напрямую. Используйте `HasField`, чтобы отличить пропущенный лимит от нуля. Если поле пропущено, передайте в модель `None`; явный ноль отклоните.
-- При отсутствии изображения или ошибке валидации верните `INVALID_ARGUMENT`. Для корректного запроса вызовите `runner.predict(value, protocol="grpc")` и верните все четыре поля результата.
-- В `build_grpc_server(runner)` создайте сервер с пулом потоков, зарегистрируйте в нём `Predictor` и верните сервер. Выбор порта и запуск уже написаны.
+Удалить оба контейнера и запустить новый HTTP-контейнер с тем же томом
+`hw2-logs`. После его готовности найти запись с прежним ID — она должна
+сохраниться после замены контейнеров:
 
-**Тесты**
+```bash
+docker rm -f hw2-http hw2-grpc
 
-- Добавьте в `tests/` два теста: один на допустимую границу, другой на неверный вход. Можно проверить `CaptionInput` напрямую или вызвать обработчик. Выберите случаи, которых нет в выданных тестах и `check.py`; смена протокола для того же входа не считается новым случаем.
-- Сгенерируйте классы из контракта и запустите все тесты:
+docker run -d --name hw2-http --network hw2-network \
+  -p 127.0.0.1:8000:8000 \
+  --mount "type=bind,source=$PWD/../assets,target=/models,readonly" \
+  --mount type=volume,source=hw2-logs,target=/logs \
+  hw2:model http
 
-  ```bash
-  bash run_tools.sh python -m grpc_tools.protoc -Iproto \
-    --python_out=. --grpc_python_out=. proto/predict.proto
-  bash run_tools.sh pytest -q
-  ```
+curl --fail --retry 60 --retry-delay 2 --retry-connrefused \
+  --retry-max-time 180 http://127.0.0.1:8000/health
+docker exec hw2-http cat /logs/requests.jsonl | grep -F -- "$grpc_request_id"
+```
 
-### 2. Запустите оба сервиса
+Удалить проверочный контейнер, чтобы освободить имя:
 
-- В [Dockerfile](starter/Dockerfile) используйте базовый образ `python:3.13.12-slim`. Установите зависимости из `requirements.txt` с `--extra-index-url https://download.pytorch.org/whl/cpu`.
-- Скопируйте `model.py`, `service.py` и `proto/` в образ. Сгенерируйте классы Protobuf при сборке. Веса и журнал оставьте вне образа.
-- Задайте `MODEL_DIR=/models`, `LOG_PATH=/logs/requests.jsonl`, `HF_HUB_OFFLINE=1` и `TRANSFORMERS_OFFLINE=1`. Настройте точку входа `python service.py`, которая принимает аргумент `http` или `grpc`.
-- Соберите образ и создайте общий том для журнала:
+```bash
+docker rm -f hw2-http
+```
 
-  ```bash
-  docker build -t hw2:model .
-  docker volume create hw2-logs
-  ```
+### Запуск без весов
 
-- Запустите из этого образа два контейнера в сети `hw2-network` (её уже создал `run_tools.sh`). В каждом подключите `../assets` только для чтения, а том `hw2-logs` — для записи:
+```bash
+hw2_empty_dir=$(mktemp -d)
+docker run --rm \
+  --mount "type=bind,source=$hw2_empty_dir,target=/models,readonly" \
+  hw2:model http
+```
 
-  ```bash
-  docker run -d --name hw2-http --network hw2-network -p 127.0.0.1:8000:8000 \
-    --mount type=bind,source="$PWD/../assets",target=/models,readonly \
-    --mount type=volume,source=hw2-logs,target=/logs \
-    hw2:model http
-  docker run -d --name hw2-grpc --network hw2-network -p 127.0.0.1:50051:50051 \
-    --mount type=bind,source="$PWD/../assets",target=/models,readonly \
-    --mount type=volume,source=hw2-logs,target=/logs \
-    hw2:model grpc
-  ```
+![alt text](images/image-5.png)
 
-- Проверьте готовность HTTP командой `curl http://127.0.0.1:8000/health`: ожидайте `ready: true` и версию модели. Для gRPC проверьте вывод `docker logs hw2-grpc`: в нём должна появиться строка `gRPC ready`.
+Удалить пустой временный каталог, созданный для проверки запуска без весов:
 
-### 3. Проверьте результат
-
-- **Ответы модели.** Запустите клиент. Он проверит четыре запроса: для каждого подпись, версия модели и хеш изображения должны совпасть в Python, HTTP и gRPC. У каждого сетевого запроса должен быть свой ID.
-
-  ```bash
-  bash run_tools.sh python check.py \
-    --http http://hw2-http:8000 --grpc hw2-grpc:50051 --report state/responses.json
-  ```
-
-  Ожидаемая последняя строка: `OK: 4 captions × Python/HTTP/gRPC; 6 shared invalid inputs + invalid HTTP base64`.
-
-- **Права на модель.** Попробуйте записать файл в каталог модели. Ожидаемая ошибка — `Read-only file system`:
-
-  ```bash
-  docker exec hw2-http python -c \
-    'from pathlib import Path; Path("/models/write-probe").write_text("x")'
-  ```
-
-- **Общий журнал.** В `state/responses.json` выберите ответ с `"protocol": "grpc"`. Его `request_id` должен быть виден из HTTP-контейнера: проверьте вывод `docker exec hw2-http cat /logs/requests.jsonl`.
-- **Сохранность журнала.** Удалите оба контейнера (`docker rm -f hw2-http hw2-grpc`). Повторите команду запуска HTTP из шага 2 с тем же томом и найдите в журнале тот же `request_id`. Затем удалите контейнер командой `docker rm -f hw2-http`, чтобы освободить имя. Том сохранится.
-- **Запуск без весов.** Подключите пустой каталог вместо модели. Сервис должен завершиться с ошибкой `Model files missing`:
-
-  ```bash
-  empty_dir=$(mktemp -d)
-  docker run --rm --mount type=bind,source="$empty_dir",target=/models,readonly hw2:model http
-  ```
-
-## Сдача и оценивание
-
-- Пришлите ссылку на репозиторий и хеш коммита. Не добавляйте в Git веса, окружение и сгенерированные Python-файлы.
-- В README своего репозитория укажите команды запуска и проверки. Приложите вывод pytest и клиента.
-- Приложите обе ошибки из шага 3 и запись журнала с одним и тем же gRPC `request_id` до и после замены контейнеров.
-- Укажите, какую ошибку ловит каждый из двух ваших тестов. Если использовали ИИ, напишите, что проверили сами.
-
-**Сдал / не сдал.** Работа сдана, если по вашему README из чистого клона можно запустить оба сервиса, пройти все тесты (включая два ваших) и повторить проверки из шага 3.
-
-На защите объясните, как передаётся изображение, чем отсутствие лимита отличается от нуля и почему для весов и журнала выбраны разные способы хранения.
-
-## Источники
-
-- [gRPC на Python: от файла .proto до работающего сервера](https://grpc.io/docs/languages/python/basics/).
-- [Docker: чем bind mount отличается от тома](https://docs.docker.com/engine/storage/).
-- [Карточка модели SmolVLM-256M-Instruct](https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct).
+```bash
+rmdir "$hw2_empty_dir"
+```
