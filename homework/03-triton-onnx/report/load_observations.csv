@@ -1,0 +1,3 @@
+concurrency,batch_size,measurement_interval_ms,inferences_per_second,client_p95_ms,request_count,status,source
+1,1,5000,64.8269,17.759,1168,completed_mode_then_C4_failed,transcribed_from_perf_analyzer_stdout
+4,1,2000,96.9792,47.177,700,completed_separate_short_run,transcribed_from_perf_analyzer_stdout
